@@ -65,6 +65,7 @@ nav:
   - Home: index.md
   - Quickstart: quickstart.md
   - "Comparison: vs commercial vendors": comparison.md
+  - Capability Status: status.md
   - Architecture:
     - Overview: architecture/overview.md
     - Control Plane: architecture/control-plane.md
