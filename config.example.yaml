@@ -1,23 +1,80 @@
+# OIAF server configuration example.
+#
+# Copy to config.yaml and start with `oiafd -config config.yaml`. Keys omitted
+# from the file keep their built-in defaults; environment variables override
+# file values (see core/internal/config/config.go for the full list).
+#
+# Authentication token files (written by oiafd, never committed):
+# - On first start, unless OIAF_ADMIN_TOKEN / OIAF_ADAPTER_TOKEN is set, oiafd
+#   generates a random 32-byte hex token and stores it in .oiaf/admin-token and
+#   .oiaf/adapter-token under the working directory. The .oiaf directory is
+#   created mode 0700 and each token file mode 0600. .oiaf/ is gitignored.
+# - A non-empty OIAF_ADMIN_TOKEN or OIAF_ADAPTER_TOKEN environment variable
+#   overrides the file and skips reading/writing it. If the variable is unset,
+#   an existing token file is reused after trimming leading and trailing
+#   whitespace, including a trailing newline. The trimmed token must be
+#   non-empty and contain no interior whitespace; an empty or whitespace-only
+#   file, or a token with interior spaces, tabs, or line breaks, is rejected at
+#   startup.
+# - Treat these files as credentials: restrict OS access, never commit or log
+#   them, and provision tokens from a secret manager or restricted environment
+#   file in production. API-created adapter tokens are separate: the plaintext
+#   is returned once on create/rotate, only a bcrypt hash is stored, and the
+#   token is bound to that adapter's ID.
+
 server:
   addr: 127.0.0.1:8080
   log_level: info
   log_format: json
+  # ui_enabled only gates a static placeholder page ("OIAF Admin UI /
+  # Coming soon"); there is no admin UI. Set false to disable it.
   ui_enabled: true
+  # metrics_enabled gates a placeholder /metrics response, not real metrics.
   metrics_enabled: true
+  # Optional TLS: both files must be set for the listener to serve HTTPS.
+  # tls_cert_file: /etc/oiaf/tls/server.crt
+  # tls_key_file: /etc/oiaf/tls/server.key
+  # Optional comma-separated integration-event webhook URLs (empty = offline,
+  # no event emission). The -webhooks flag overrides this value.
+  # webhooks: https://example.internal/events
 
 storage:
-  driver: memory
+  # Durable single-node local store: an atomic JSON snapshot containing all
+  # state (identities, devices, adapters, policies, challenges, factors, auth
+  # tokens, audit events and hash chain, behavioural profiles). Requires a
+  # writable path (or OIAF_STORAGE_PATH). Parent directories are created 0700;
+  # snapshot and temp files are 0600. The full state stays in memory and is
+  # persisted after every mutation; writes are serialized and atomically
+  # renamed. Single-node only: no HA, no multi-node sharing, and no external
+  # database. A corrupt, invalid, or unsupported-version snapshot is rejected
+  # at startup and never overwritten.
+  # The example path ./data/oiaf-state.json is gitignored (/data/) so a local
+  # snapshot cannot be committed accidentally. Snapshot and temp files remain
+  # 0600; keep durable files outside source control.
+  driver: file
+  path: ./data/oiaf-state.json
+  # The built-in default (and the only other supported driver) is ephemeral
+  # in-memory storage; all state, including the audit hash chain, is lost on
+  # restart:
+  # driver: memory
+  # Unsupported drivers (including postgres / OIAF_DATABASE_URL) are rejected
+  # at startup; driver=file requires storage.path.
 
 security:
   challenge_ttl_seconds: 300
   totp_max_attempts: 5
   push_timestamp_skew_seconds: 60
+  # Config field retained for compatibility; no cookie-authenticated session
+  # flow currently reads it.
   require_secure_cookies: true
 
 # WebAuthn (FIDO2/passkey) MFA factor. rp_id is the effective domain (no
 # scheme or port); rp_origins is a comma-separated allowlist of browser
 # origins. Env overrides: OIAF_WEBAUTHN_RP_ID, OIAF_WEBAUTHN_RP_ORIGINS,
-# OIAF_WEBAUTHN_RP_DISPLAY_NAME. Clear rp_id to disable the factor.
+# OIAF_WEBAUTHN_RP_DISPLAY_NAME, OIAF_WEBAUTHN_REQUIRE_USER_VERIFICATION.
+# Clear rp_id (or rp_origins) to disable the factor; its endpoints then
+# return 503. Ceremonies are tested against a software authenticator only;
+# hardware-key validation is still open.
 webauthn:
   # Effective Relying Party domain (no scheme, no port). Production must set
   # this to your real domain. Env: OIAF_WEBAUTHN_RP_ID
@@ -35,6 +92,9 @@ webauthn:
   require_user_verification: false
 
 policy:
+  # Configured default-deny posture. Note: the policy engine's fallback for a
+  # disabled or non-matching policy is sensitivity-based (high/critical deny,
+  # low allow, otherwise deny); see docs/status.md.
   default_effect: deny
 
 risk:
@@ -43,3 +103,13 @@ risk:
     elevated: 49
     high: 74
     very_high: 89
+
+# Optional AD inventory/discovery settings (consumed by core/internal/config).
+# Active Directory integration is offline-tested only and has not been run
+# against a live AD environment; leave unset unless you are evaluating it.
+# ad:
+#   ldap_url: ldaps://dc.example.internal:636
+#   bind_dn: CN=oiaf,OU=Service Accounts,DC=example,DC=internal
+#   bind_password: <from a secret manager, never commit>
+#   base_dn: DC=example,DC=internal
+#   insecure_skip_verify: false

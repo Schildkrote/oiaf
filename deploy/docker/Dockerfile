@@ -1,9 +1,12 @@
 FROM golang:1.26.6 AS builder
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_DATE=unknown
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o /oiafd ./core/cmd/oiafd
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/Schildkrote/oiaf/core/internal/server.Version=${VERSION} -X github.com/Schildkrote/oiaf/core/internal/server.Commit=${COMMIT} -X github.com/Schildkrote/oiaf/core/internal/server.BuildDate=${BUILD_DATE}" -o /oiafd ./core/cmd/oiafd
 RUN CGO_ENABLED=0 GOOS=linux go build -o /oiafctl ./cli/oiafctl
 
 FROM gcr.io/distroless/static-debian12:nonroot

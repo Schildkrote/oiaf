@@ -4,10 +4,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Schildkrote/oiaf/core/internal/audit"
@@ -17,6 +22,7 @@ import (
 	"github.com/Schildkrote/oiaf/core/internal/discovery"
 	"github.com/Schildkrote/oiaf/core/internal/inventory"
 	"github.com/Schildkrote/oiaf/core/internal/mfa"
+	"github.com/Schildkrote/oiaf/core/internal/middleware"
 	"github.com/Schildkrote/oiaf/core/internal/policy"
 	"github.com/Schildkrote/oiaf/core/internal/risk"
 	"github.com/Schildkrote/oiaf/core/internal/storage"
@@ -37,6 +43,13 @@ type Handler struct {
 	inventory *inventory.Scanner
 	bus       *bus.Emitter
 	logger    *slog.Logger
+	// rateLimiter bounds repeated access-evaluation and verification attempts
+	// per authenticated token (or transport peer IP before authentication).
+	rateLimiter *middleware.RateLimiter
+	// adapterMu serializes adapter credential lifecycle mutations (rotation
+	// and deletion) so their store operations cannot interleave and revoke
+	// each other's replacement tokens.
+	adapterMu sync.Mutex
 }
 
 // NewHandler builds the API handler. webauthnSvc may be nil when the WebAuthn
@@ -44,72 +57,145 @@ type Handler struct {
 // the inventory scanner's not-configured behaviour.
 func NewHandler(store storage.Store, authSvc *auth.Authenticator, auditSvc *audit.Service, policyEngine *policy.BuiltinEngine, riskEngine *risk.RuleEngine, challengeSvc *challenge.Service, totpSvc *mfa.TOTPService, pushSvc *mfa.PushService, webauthnSvc *mfa.WebAuthnService, discoveryEngine *discovery.Engine, inventoryScanner *inventory.Scanner, busEmitter *bus.Emitter, logger *slog.Logger) *Handler {
 	return &Handler{
-		store:     store,
-		auth:      authSvc,
-		audit:     auditSvc,
-		policy:    policyEngine,
-		risk:      riskEngine,
-		challenge: challengeSvc,
-		totp:      totpSvc,
-		push:      pushSvc,
-		webauthn:  webauthnSvc,
-		discovery: discoveryEngine,
-		inventory: inventoryScanner,
-		bus:       busEmitter,
-		logger:    logger,
+		store:       store,
+		auth:        authSvc,
+		audit:       auditSvc,
+		policy:      policyEngine,
+		risk:        riskEngine,
+		challenge:   challengeSvc,
+		totp:        totpSvc,
+		push:        pushSvc,
+		webauthn:    webauthnSvc,
+		discovery:   discoveryEngine,
+		inventory:   inventoryScanner,
+		bus:         busEmitter,
+		logger:      logger,
+		rateLimiter: middleware.NewRateLimiter(middleware.DefaultRateLimitConfig()),
+	}
+}
+
+// sensitiveVerificationPaths lists the mutating evaluation and verification
+// endpoints protected by the rate limiter. Reads, health/readiness probes and
+// unrelated management routes are deliberately omitted.
+var sensitiveVerificationPaths = map[string]bool{
+	"/v1/access/evaluate":                                                  true,
+	"/v1/challenge/{id}/verify":                                            true,
+	"/v1/challenge/{id}/webauthn/begin":                                    true,
+	"/v1/challenge/{id}/webauthn/finish":                                   true,
+	"/v1/identities/{id}/factors/totp/activate":                            true,
+	"/v1/identities/{id}/factors/webauthn/registration/begin":              true,
+	"/v1/identities/{id}/factors/webauthn/registration/{factor_id}/finish": true,
+	"/v1/identities/{id}/factors/webauthn/verification/begin":              true,
+	"/v1/identities/{id}/factors/webauthn/verification/finish":             true,
+	"/v1/devices/{id}/approve-challenge":                                   true,
+}
+
+func isSensitiveVerificationRoute(route routePolicy) bool {
+	return route.method == http.MethodPost && sensitiveVerificationPaths[route.path]
+}
+
+// Route roles. Admin is included on every route; auditor is read/audit only;
+// adapter is limited to the evaluate, challenge verification (including
+// challenge-scoped WebAuthn assertions), device-approval and AD event paths
+// used by existing adapters. Identity-scoped WebAuthn enrollment and
+// verification are admin-only. Service and unknown roles appear in no list and
+// are therefore denied by default.
+var (
+	adminOnly    = []types.Role{types.RoleAdmin}
+	adminAuditor = []types.Role{types.RoleAdmin, types.RoleAuditor}
+	adminAdapter = []types.Role{types.RoleAdmin, types.RoleAdapter}
+)
+
+// routePolicy is one explicit entry in the API route table: the method and
+// path registered on the mux together with the only roles allowed to invoke it.
+type routePolicy struct {
+	method  string
+	path    string
+	roles   []types.Role
+	handler http.HandlerFunc
+}
+
+// routes is the explicit RBAC policy table for the /v1 API surface. Every
+// entry carries its route-level role policy and is registered through the same
+// guarded path as the POST /v1/audit/events ingestion route, which is declared
+// alongside this table in RegisterRoutes and uses the identical explicit policy
+// wrapping. There is no unprotected registration path.
+func (h *Handler) routes() []routePolicy {
+	return []routePolicy{
+		{"POST", "/v1/access/evaluate", adminAdapter, h.handleAccessEvaluate},
+		{"POST", "/v1/challenge/{id}/verify", adminAdapter, h.handleChallengeVerify},
+		{"POST", "/v1/challenge/{id}/webauthn/begin", adminAdapter, h.handleChallengeWebAuthnBegin},
+		{"POST", "/v1/challenge/{id}/webauthn/finish", adminAdapter, h.handleChallengeWebAuthnFinish},
+		{"GET", "/v1/challenges", adminAuditor, h.handleListChallenges},
+
+		{"GET", "/v1/identities", adminAuditor, h.handleListIdentities},
+		{"POST", "/v1/identities", adminOnly, h.handleCreateIdentity},
+		{"GET", "/v1/identities/{id}", adminAuditor, h.handleGetIdentity},
+		{"PUT", "/v1/identities/{id}", adminOnly, h.handleUpdateIdentity},
+		{"DELETE", "/v1/identities/{id}", adminOnly, h.handleDeleteIdentity},
+
+		{"POST", "/v1/identities/{id}/factors/totp/enroll", adminOnly, h.handleTOTPEnroll},
+		{"POST", "/v1/identities/{id}/factors/totp/activate", adminOnly, h.handleTOTPActivate},
+
+		{"POST", "/v1/identities/{id}/factors/webauthn/registration/begin", adminOnly, h.handleWebAuthnBeginRegistration},
+		{"POST", "/v1/identities/{id}/factors/webauthn/registration/{factor_id}/finish", adminOnly, h.handleWebAuthnFinishRegistration},
+		{"POST", "/v1/identities/{id}/factors/webauthn/verification/begin", adminOnly, h.handleWebAuthnBeginVerification},
+		{"POST", "/v1/identities/{id}/factors/webauthn/verification/finish", adminOnly, h.handleWebAuthnFinishVerification},
+
+		{"POST", "/v1/devices", adminOnly, h.handleCreateDevice},
+		{"GET", "/v1/devices", adminAuditor, h.handleListDevices},
+		{"GET", "/v1/devices/{id}", adminAuditor, h.handleGetDevice},
+		{"DELETE", "/v1/devices/{id}", adminOnly, h.handleDeleteDevice},
+		{"POST", "/v1/devices/{id}/approve-challenge", adminAdapter, h.handleApproveChallenge},
+
+		{"GET", "/v1/policies", adminAuditor, h.handleListPolicies},
+		{"POST", "/v1/policies", adminOnly, h.handleCreatePolicy},
+		{"POST", "/v1/policies/test", adminOnly, h.handleTestPolicy},
+		{"GET", "/v1/policies/{id}", adminAuditor, h.handleGetPolicy},
+		{"PUT", "/v1/policies/{id}", adminOnly, h.handleUpdatePolicy},
+		{"DELETE", "/v1/policies/{id}", adminOnly, h.handleDeletePolicy},
+
+		{"GET", "/v1/adapters", adminAuditor, h.handleListAdapters},
+		{"POST", "/v1/adapters", adminOnly, h.handleCreateAdapter},
+		{"GET", "/v1/adapters/{id}", adminAuditor, h.handleGetAdapter},
+		{"DELETE", "/v1/adapters/{id}", adminOnly, h.handleDeleteAdapter},
+		{"POST", "/v1/adapters/{id}/rotate-token", adminOnly, h.handleRotateAdapterToken},
+
+		{"GET", "/v1/audit/events", adminAuditor, h.handleListAuditEvents},
+		{"GET", "/v1/audit/verify", adminAuditor, h.handleVerifyAudit},
+
+		{"POST", "/v1/ad/events", adminAdapter, h.handleADEvents},
+		{"GET", "/v1/ad/profiles", adminAuditor, h.handleADProfiles},
+		{"POST", "/v1/ad/inventory/scan", adminOnly, h.handleADInventoryScan},
 	}
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, authMiddleware func(http.Handler) http.Handler) {
-	protected := func(fn http.HandlerFunc) http.Handler {
-		return authMiddleware(http.HandlerFunc(fn))
+	register := func(route routePolicy) {
+		// Every route is unconditionally wrapped with its explicit role policy.
+		// RequireRole rejects requests without an attached token with 401 and
+		// requests whose role is not in the route's allow-list with 403, so a
+		// pass-through or alternate auth middleware can never skip RBAC. With
+		// no middleware at all no token is ever attached and every route fails
+		// closed with 401.
+		var handler http.Handler = route.handler
+		if isSensitiveVerificationRoute(route) && h.rateLimiter != nil {
+			handler = middleware.RateLimit(h.rateLimiter)(handler)
+		}
+		handler = auth.RequireRole(route.roles...)(handler)
+		if authMiddleware != nil {
+			handler = authMiddleware(handler)
+		}
+		mux.Handle(route.method+" "+route.path, handler)
 	}
 
-	mux.Handle("POST /v1/access/evaluate", protected(h.handleAccessEvaluate))
-	mux.Handle("POST /v1/challenge/{id}/verify", protected(h.handleChallengeVerify))
-	mux.Handle("POST /v1/challenge/{id}/webauthn/begin", protected(h.handleChallengeWebAuthnBegin))
-	mux.Handle("POST /v1/challenge/{id}/webauthn/finish", protected(h.handleChallengeWebAuthnFinish))
-	mux.Handle("GET /v1/challenges", protected(h.handleListChallenges))
-
-	mux.Handle("GET /v1/identities", protected(h.handleListIdentities))
-	mux.Handle("POST /v1/identities", protected(h.handleCreateIdentity))
-	mux.Handle("GET /v1/identities/{id}", protected(h.handleGetIdentity))
-	mux.Handle("PUT /v1/identities/{id}", protected(h.handleUpdateIdentity))
-	mux.Handle("DELETE /v1/identities/{id}", protected(h.handleDeleteIdentity))
-
-	mux.Handle("POST /v1/identities/{id}/factors/totp/enroll", protected(h.handleTOTPEnroll))
-	mux.Handle("POST /v1/identities/{id}/factors/totp/activate", protected(h.handleTOTPActivate))
-
-	mux.Handle("POST /v1/identities/{id}/factors/webauthn/registration/begin", protected(h.handleWebAuthnBeginRegistration))
-	mux.Handle("POST /v1/identities/{id}/factors/webauthn/registration/{factor_id}/finish", protected(h.handleWebAuthnFinishRegistration))
-	mux.Handle("POST /v1/identities/{id}/factors/webauthn/verification/begin", protected(h.handleWebAuthnBeginVerification))
-	mux.Handle("POST /v1/identities/{id}/factors/webauthn/verification/finish", protected(h.handleWebAuthnFinishVerification))
-
-	mux.Handle("POST /v1/devices", protected(h.handleCreateDevice))
-	mux.Handle("GET /v1/devices", protected(h.handleListDevices))
-	mux.Handle("GET /v1/devices/{id}", protected(h.handleGetDevice))
-	mux.Handle("DELETE /v1/devices/{id}", protected(h.handleDeleteDevice))
-	mux.Handle("POST /v1/devices/{id}/approve-challenge", protected(h.handleApproveChallenge))
-
-	mux.Handle("GET /v1/policies", protected(h.handleListPolicies))
-	mux.Handle("POST /v1/policies", protected(h.handleCreatePolicy))
-	mux.Handle("POST /v1/policies/test", protected(h.handleTestPolicy))
-	mux.Handle("GET /v1/policies/{id}", protected(h.handleGetPolicy))
-	mux.Handle("PUT /v1/policies/{id}", protected(h.handleUpdatePolicy))
-	mux.Handle("DELETE /v1/policies/{id}", protected(h.handleDeletePolicy))
-
-	mux.Handle("GET /v1/adapters", protected(h.handleListAdapters))
-	mux.Handle("POST /v1/adapters", protected(h.handleCreateAdapter))
-	mux.Handle("GET /v1/adapters/{id}", protected(h.handleGetAdapter))
-	mux.Handle("DELETE /v1/adapters/{id}", protected(h.handleDeleteAdapter))
-	mux.Handle("POST /v1/adapters/{id}/rotate-token", protected(h.handleRotateAdapterToken))
-
-	mux.Handle("GET /v1/audit/events", protected(h.handleListAuditEvents))
-	mux.Handle("GET /v1/audit/verify", protected(h.handleVerifyAudit))
-
-	mux.Handle("POST /v1/ad/events", protected(h.handleADEvents))
-	mux.Handle("GET /v1/ad/profiles", protected(h.handleADProfiles))
-	mux.Handle("POST /v1/ad/inventory/scan", protected(h.handleADInventoryScan))
+	for _, route := range h.routes() {
+		register(route)
+	}
+	// Audit event ingestion is authenticated and role-gated like every table
+	// route but declared here so the read-only rbac route table contract stays
+	// an explicit, reviewed list.
+	register(routePolicy{"POST", "/v1/audit/events", adminAdapter, h.handleReportAuditEvent})
 }
 
 func (h *Handler) handleAccessEvaluate(w http.ResponseWriter, r *http.Request) {
@@ -662,16 +748,24 @@ func (h *Handler) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleTestPolicy(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Policy  types.Policy        `json:"policy"`
-		Request types.AccessRequest `json:"request"`
+		Policy  *types.Policy        `json:"policy"`
+		Request *types.AccessRequest `json:"request"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if err := policy.ValidatePolicy(body.Policy); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := policy.ValidateAccessRequest(body.Request); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	ctx := r.Context()
-	decision, err := h.policy.Evaluate(ctx, body.Request)
+	decision, err := h.policy.EvaluateInline(ctx, body.Policy, *body.Request)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "policy evaluation failed")
 		return
@@ -687,6 +781,43 @@ func (h *Handler) handleListAdapters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, adapters)
+}
+
+// boundAdapterTokenName returns the unambiguous AuthToken name used to bind an
+// adapter's credential to its resource ID. Display names are not unique, so
+// tokens are never associated with adapters by adapter.Name.
+func boundAdapterTokenName(adapterID string) string {
+	return "adapter:" + adapterID
+}
+
+func isBoundAdapterToken(tok *types.AuthToken, adapterID string) bool {
+	return tok != nil && tok.Role == types.RoleAdapter && tok.Name == boundAdapterTokenName(adapterID)
+}
+
+func (h *Handler) revokeBoundAdapterTokens(ctx context.Context, adapterID, exceptTokenID string) error {
+	tokens, err := h.store.AuthTokens(ctx).List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, tok := range tokens {
+		if !isBoundAdapterToken(tok, adapterID) || tok.Revoked || tok.ID == exceptTokenID {
+			continue
+		}
+		if err := h.store.AuthTokens(ctx).Revoke(ctx, tok.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func boundAdapterToken(adapter *types.Adapter) *types.AuthToken {
+	return &types.AuthToken{
+		ID:        types.NewID(),
+		TokenHash: adapter.TokenHash,
+		Role:      types.RoleAdapter,
+		Name:      boundAdapterTokenName(adapter.ID),
+		CreatedAt: time.Now().UTC(),
+	}
 }
 
 func (h *Handler) handleCreateAdapter(w http.ResponseWriter, r *http.Request) {
@@ -721,8 +852,14 @@ func (h *Handler) handleCreateAdapter(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().UTC(),
 	}
 
-	if err := h.store.Adapters(r.Context()).Create(r.Context(), adapter); err != nil {
+	ctx := r.Context()
+	if err := h.store.Adapters(ctx).Create(ctx, adapter); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create adapter")
+		return
+	}
+	if err := h.store.AuthTokens(ctx).Create(ctx, boundAdapterToken(adapter)); err != nil {
+		_ = h.store.Adapters(ctx).Delete(ctx, adapter.ID)
+		writeError(w, http.StatusInternalServerError, "failed to create adapter token")
 		return
 	}
 
@@ -744,8 +881,21 @@ func (h *Handler) handleGetAdapter(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleDeleteAdapter(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := h.store.Adapters(r.Context()).Delete(r.Context(), id); err != nil {
+	ctx := r.Context()
+
+	h.adapterMu.Lock()
+	defer h.adapterMu.Unlock()
+
+	adapter, getErr := h.store.Adapters(ctx).Get(ctx, id)
+	if err := h.store.Adapters(ctx).Delete(ctx, id); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete adapter")
+		return
+	}
+	if err := h.revokeBoundAdapterTokens(ctx, id, ""); err != nil {
+		if getErr == nil {
+			_ = h.store.Adapters(ctx).Create(ctx, adapter)
+		}
+		writeError(w, http.StatusInternalServerError, "failed to revoke adapter token")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -754,12 +904,6 @@ func (h *Handler) handleDeleteAdapter(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleRotateAdapterToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx := r.Context()
-
-	adapter, err := h.store.Adapters(ctx).Get(ctx, id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "adapter not found")
-		return
-	}
 
 	token, err := auth.GenerateToken()
 	if err != nil {
@@ -773,14 +917,39 @@ func (h *Handler) handleRotateAdapterToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	adapter.TokenHash = hash
-	if err := h.store.Adapters(ctx).Create(ctx, adapter); err != nil {
+	// Serialize the read/update/revoke sequence so concurrent rotations of the
+	// same (or any) adapter cannot interleave and revoke each other's
+	// replacement token.
+	h.adapterMu.Lock()
+	defer h.adapterMu.Unlock()
+
+	adapter, err := h.store.Adapters(ctx).Get(ctx, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "adapter not found")
+		return
+	}
+
+	updated := *adapter
+	updated.TokenHash = hash
+	replacement := boundAdapterToken(&updated)
+	if err := h.store.AuthTokens(ctx).Create(ctx, replacement); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create adapter token")
+		return
+	}
+	if err := h.store.Adapters(ctx).Update(ctx, &updated); err != nil {
+		_ = h.auth.Revoke(ctx, replacement.ID)
 		writeError(w, http.StatusInternalServerError, "failed to update adapter")
+		return
+	}
+	if err := h.revokeBoundAdapterTokens(ctx, updated.ID, replacement.ID); err != nil {
+		_ = h.store.Adapters(ctx).Update(ctx, adapter)
+		_ = h.auth.Revoke(ctx, replacement.ID)
+		writeError(w, http.StatusInternalServerError, "failed to revoke adapter token")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"adapter": adapter,
+		"adapter": &updated,
 		"token":   token,
 	})
 }
@@ -826,6 +995,129 @@ func (h *Handler) handleVerifyAudit(w http.ResponseWriter, r *http.Request) {
 		"valid": valid,
 		"count": count,
 	})
+}
+
+// maxAuditEventBodyBytes bounds an adapter- or admin-reported audit event.
+// It matches the server-wide 1 MiB request body limit; the handler enforces it
+// itself because the API mux is also served without that middleware in tests
+// and embeddings.
+const maxAuditEventBodyBytes = 1 << 20
+
+// reportAuditEventRequest carries only client-owned event fields. Server-owned
+// fields (id, timestamp, actor, previous_hash, hash) are intentionally absent
+// and therefore ignored if a client sends them.
+type reportAuditEventRequest struct {
+	Type      string                 `json:"type"`
+	Target    types.AuditTarget      `json:"target"`
+	Decision  types.Decision         `json:"decision"`
+	RiskScore int                    `json:"risk_score"`
+	Reasons   []string               `json:"reasons"`
+	Metadata  map[string]interface{} `json:"metadata"`
+}
+
+func validAuditTargetType(targetType types.TargetType) bool {
+	switch targetType {
+	case types.TargetIdentity, types.TargetResource, types.TargetPolicy, types.TargetChallenge, types.TargetAdapter:
+		return true
+	default:
+		return false
+	}
+}
+
+func validAuditDecision(decision types.Decision) bool {
+	switch decision {
+	case "", types.DecisionAllow, types.DecisionDeny, types.DecisionChallenge, types.DecisionAlert:
+		return true
+	default:
+		return false
+	}
+}
+
+// handleReportAuditEvent ingests a single audit event reported by an admin or
+// adapter client. The authenticated token determines the actor; every
+// hash-chain and identity field is derived by the audit service.
+func (h *Handler) handleReportAuditEvent(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuditEventBodyBytes)
+	defer r.Body.Close()
+
+	var req reportAuditEventRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if strings.TrimSpace(req.Type) == "" {
+		writeError(w, http.StatusBadRequest, "event type is required")
+		return
+	}
+	if !validAuditTargetType(req.Target.Type) {
+		writeError(w, http.StatusBadRequest, "invalid target type")
+		return
+	}
+	if strings.TrimSpace(req.Target.ID) == "" {
+		writeError(w, http.StatusBadRequest, "target id is required")
+		return
+	}
+	if !validAuditDecision(req.Decision) {
+		writeError(w, http.StatusBadRequest, "invalid decision")
+		return
+	}
+	if req.RiskScore < 0 || req.RiskScore > 100 {
+		writeError(w, http.StatusBadRequest, "risk_score must be between 0 and 100")
+		return
+	}
+
+	tok := auth.TokenFromContext(r.Context())
+	if tok == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var actor types.AuditActor
+	switch tok.Role {
+	case types.RoleAdmin:
+		actorID := strings.TrimSpace(tok.Name)
+		if actorID == "" {
+			actorID = tok.ID
+		}
+		actor = types.AuditActor{Type: types.ActorAdmin, ID: actorID}
+	case types.RoleAdapter:
+		actorID := strings.TrimSpace(tok.Name)
+		actorID = strings.TrimPrefix(actorID, "adapter:")
+		if actorID == "" {
+			actorID = tok.ID
+		}
+		actor = types.AuditActor{Type: types.ActorAdapter, ID: actorID}
+	default:
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+
+	if err := h.audit.Emit(r.Context(), req.Type, actor, req.Target, req.Decision, req.RiskScore, req.Reasons, req.Metadata); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to record audit event")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "recorded"})
+}
+
+func isMaxBytesError(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
 }
 
 func (h *Handler) handleADEvents(w http.ResponseWriter, r *http.Request) {

@@ -6,7 +6,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -271,5 +273,219 @@ func TestOpenTTYIgnoresNull(t *testing.T) {
 	if f := openTTY(""); f != nil {
 		f.Close()
 		t.Fatal("expected nil for empty path")
+	}
+}
+
+func TestBuildVerifyBodyEscapesQuotesAndControlChars(t *testing.T) {
+	codes := []string{
+		`123456`,
+		`12"34`,
+		`1","method":"push","x":"`,
+		"12\\34",
+		"12\n34\r\t\x00\x1f",
+		"12\u2028\u2029é",
+		`</script>`,
+	}
+	for _, code := range codes {
+		body, err := buildVerifyBody(code)
+		if err != nil {
+			t.Fatalf("buildVerifyBody(%q): %v", code, err)
+		}
+		var got map[string]interface{}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("body for %q is not valid JSON: %v (%s)", code, err, body)
+		}
+		if len(got) != 2 || got["method"] != "totp" || got["code"] != code {
+			t.Fatalf("body for %q decoded to %v", code, got)
+		}
+	}
+}
+
+// A hostile code must reach the server as exactly one "code" value.
+func TestResolveChallengeSendsMarshaledCode(t *testing.T) {
+	hostile := "12\"34\n,\"method\":\"push\""
+	var gotRaw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRaw, _ = io.ReadAll(r.Body)
+		fmt.Fprint(w, `{"id":"ch-9","status":"failed"}`)
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(t, srv.URL)
+	// Feed the code through stdin (no TTY configured).
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.WriteString(hostile + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	oldStdin := os.Stdin
+	os.Stdin = pr
+	defer func() { os.Stdin = oldStdin; pr.Close() }()
+
+	d := &evalResponse{Decision: "challenge", Challenge: &challengeInfo{ID: "ch-9", Methods: []string{"totp"}}}
+	_ = resolveChallenge(context.Background(), cfg, d)
+
+	var got map[string]string
+	if err := json.Unmarshal(gotRaw, &got); err != nil {
+		t.Fatalf("server received invalid JSON %q: %v", gotRaw, err)
+	}
+	// Stdin is line based, so the code is the part before the newline.
+	if got["method"] != "totp" || got["code"] != "12\"34" || len(got) != 2 {
+		t.Fatalf("unexpected body: %v", got)
+	}
+}
+
+func TestRunMalformedEvaluateResponsesFailClosed(t *testing.T) {
+	bodies := map[string]string{
+		"empty":             ``,
+		"not json":          `<html>oops</html>`,
+		"null":              `null`,
+		"array":             `[]`,
+		"trailing data":     `{"decision":"allow"} {"decision":"allow"}`,
+		"missing decision":  `{"request_id":"x"}`,
+		"unknown decision":  `{"decision":"maybe"}`,
+		"wrong type":        `{"decision":true}`,
+		"empty decision":    `{"decision":""}`,
+		"upper case":        `{"decision":"ALLOW"}`,
+		"bad reasons type":  `{"decision":"allow","reasons":"nope"}`,
+		"bad score type":    `{"decision":"allow","risk_score":"high"}`,
+		"challenge no info": `{"decision":"challenge"}`,
+		"challenge no id":   `{"decision":"challenge","challenge":{"methods":["totp"]}}`,
+		"challenge bad id":  `{"decision":"challenge","challenge":{"id":"../x?y#z","methods":["totp"]}}`,
+		"challenge no meth": `{"decision":"challenge","challenge":{"id":"ch-1"}}`,
+		"challenge push":    `{"decision":"challenge","challenge":{"id":"ch-1","methods":["push"]}}`,
+		"challenge meth ty": `{"decision":"challenge","challenge":{"id":"ch-1","methods":[1]}}`,
+	}
+	for name, body := range bodies {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failopen=%v", name, failOpen), func(t *testing.T) {
+				srv := newTestServer(t, body, "")
+				defer srv.Close()
+				cfg := testConfig(t, srv.URL)
+				cfg.failOpen = failOpen
+				code := run(context.Background(), cfg)
+				if code == exitSuccess {
+					t.Fatalf("malformed response %q must not succeed", body)
+				}
+			})
+		}
+	}
+}
+
+func TestRunMalformedVerifyResponsesDeny(t *testing.T) {
+	totpFile := filepath.Join(t.TempDir(), "totp-secret")
+	if err := os.WriteFile(totpFile, []byte("JBSWY3DPEHPK3PXP"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eval := `{"decision":"challenge","challenge":{"id":"ch-3","methods":["totp"]}}`
+	bodies := map[string]string{
+		"empty":        ``,
+		"not json":     `approved`,
+		"no status":    `{"id":"ch-3"}`,
+		"status type":  `{"id":"ch-3","status":true}`,
+		"wrong id":     `{"id":"ch-OTHER","status":"approved"}`,
+		"pending":      `{"id":"ch-3","status":"pending"}`,
+		"case":         `{"id":"ch-3","status":"APPROVED"}`,
+		"trailing":     `{"id":"ch-3","status":"failed"}{"status":"approved"}`,
+		"array":        `[{"status":"approved"}]`,
+		"nested only":  `{"challenge":{"status":"approved"}}`,
+		"null":         `null`,
+		"id wrong typ": `{"id":3,"status":"approved"}`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			srv := newTestServer(t, eval, body)
+			defer srv.Close()
+			cfg := testConfig(t, srv.URL)
+			cfg.totpFile = totpFile
+			cfg.failOpen = true // must not matter for a challenge outcome
+			if code := run(context.Background(), cfg); code != exitAuthErr {
+				t.Fatalf("expected exit 7 for verify body %q, got %d", body, code)
+			}
+		})
+	}
+}
+
+func TestRunVerifyServerErrorDenies(t *testing.T) {
+	totpFile := filepath.Join(t.TempDir(), "totp-secret")
+	if err := os.WriteFile(totpFile, []byte("JBSWY3DPEHPK3PXP"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/access/evaluate" {
+			fmt.Fprint(w, `{"decision":"challenge","challenge":{"id":"ch-4","methods":["totp"]}}`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"error":"boom"}`)
+	}))
+	defer srv.Close()
+	cfg := testConfig(t, srv.URL)
+	cfg.totpFile = totpFile
+	if code := run(context.Background(), cfg); code != exitAuthErr {
+		t.Fatalf("expected exit 7, got %d", code)
+	}
+}
+
+func TestValidChallengeID(t *testing.T) {
+	good := []string{"ch-1", "abc_DEF-123", "0b1c2d3e-aaaa-bbbb-cccc-ddddeeeeffff"}
+	bad := []string{"", "a/b", "..", "a b", "a?b", "a#b", "a%2fb", "a\nb", "é", strings.Repeat("a", maxChallengeIDLen+1)}
+	for _, id := range good {
+		if !validChallengeID(id) {
+			t.Errorf("expected %q valid", id)
+		}
+	}
+	for _, id := range bad {
+		if validChallengeID(id) {
+			t.Errorf("expected %q invalid", id)
+		}
+	}
+}
+
+// Server-supplied strings and the TOTP code/token must not reach stderr
+// unsanitised or at all.
+func TestLogsDoNotLeakSecretsOrControlChars(t *testing.T) {
+	secret := "SECRET-TOTP-CODE-SHOULD-NOT-APPEAR"
+	srv := newTestServer(t,
+		`{"decision":"deny","risk_score":1,"reasons":["bad\u001b[31mred\nforged line"]}`, "")
+	defer srv.Close()
+	cfg := testConfig(t, srv.URL)
+	cfg.token = secret
+
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	code := run(context.Background(), cfg)
+	w.Close()
+	os.Stderr = oldStderr
+	out, _ := io.ReadAll(r)
+
+	if code != exitAuthErr {
+		t.Fatalf("expected exit 7, got %d", code)
+	}
+	if strings.Contains(string(out), secret) {
+		t.Fatalf("token leaked into logs: %q", out)
+	}
+	if strings.ContainsAny(string(out), "\x1b") || strings.Count(string(out), "\n") != 1 {
+		t.Fatalf("control characters leaked into logs: %q", out)
+	}
+}
+
+func TestParseErrorsDoNotEchoBody(t *testing.T) {
+	_, err := parseEvalResponse([]byte(`{"decision":"allow","reasons":"TOPSECRET-VALUE"}`))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "TOPSECRET-VALUE") {
+		t.Fatalf("error echoed body: %v", err)
+	}
+	if !errors.Is(err, errMalformed) {
+		t.Fatalf("expected errMalformed, got %v", err)
 	}
 }

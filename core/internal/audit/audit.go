@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/Schildkrote/oiaf/core/internal/storage"
@@ -16,6 +17,11 @@ import (
 
 type Service struct {
 	store storage.Store
+
+	// emitMu serializes the read-previous-hash, hash, and append sequence so
+	// concurrent Emit calls cannot fork the hash chain. It is never held by
+	// List or Verify.
+	emitMu sync.Mutex
 }
 
 func New(store storage.Store) *Service {
@@ -23,6 +29,9 @@ func New(store storage.Store) *Service {
 }
 
 func (s *Service) Emit(ctx context.Context, eventType string, actor types.AuditActor, target types.AuditTarget, decision types.Decision, riskScore int, reasons []string, metadata map[string]interface{}) error {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+
 	prevHash, err := s.store.AuditEvents(ctx).GetLastHash(ctx)
 	if err != nil {
 		return err

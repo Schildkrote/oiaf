@@ -37,7 +37,11 @@ echo "=== OIAF E2E Test ==="
 
 echo "[1/14] Building binaries..."
 cd "$ROOT_DIR"
-go build -o /tmp/oiafd-e2e ./core/cmd/oiafd || fail "build oiafd"
+VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+VERSION_LDFLAGS="-X github.com/Schildkrote/oiaf/core/internal/server.Version=${VERSION} -X github.com/Schildkrote/oiaf/core/internal/server.Commit=${COMMIT} -X github.com/Schildkrote/oiaf/core/internal/server.BuildDate=${BUILD_DATE}"
+go build -ldflags "$VERSION_LDFLAGS" -o /tmp/oiafd-e2e ./core/cmd/oiafd || fail "build oiafd"
 go build -o /tmp/oiafctl-e2e ./cli/oiafctl || fail "build oiafctl"
 go build -o /tmp/oiaf-pam-helper-e2e ./adapters/pam/oiaf-pam-helper || fail "build pam helper"
 

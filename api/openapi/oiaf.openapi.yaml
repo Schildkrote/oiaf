@@ -24,7 +24,11 @@ tags:
 paths:
   /healthz:
     get:
-      summary: Liveness probe
+      summary: Liveness probe of the local process
+      description: >-
+        Reports that the server process is alive. This is a liveness check and
+        does not evaluate the store or any external dependency; /readyz must be
+        used before routing traffic to the instance.
       security: []
       responses:
         "200":
@@ -36,16 +40,47 @@ paths:
                 properties:
                   status:
                     type: string
+                    example: ok
   /readyz:
     get:
-      summary: Readiness probe
+      summary: Readiness probe for the local server and store
+      description: >-
+        Reports whether this instance can serve API requests: the server is
+        initialized, is not shutting down, and a local read-only store probe
+        succeeds. It does not verify external integrations such as Okta, LDAP,
+        or PAM and does not claim they are reachable or healthy. Returns 503
+        with a non-secret error detail when unavailable.
       security: []
       responses:
         "200":
           description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ready
+        "503":
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: not_ready
+                  error:
+                    type: string
+                    example: store unavailable
   /version:
     get:
       summary: Version info
+      description: >-
+        Returns the build metadata of this server. Defaults to dev/unknown when
+        built without injected version metadata.
       security: []
       responses:
         "200":
@@ -55,10 +90,18 @@ paths:
               schema:
                 type: object
                 properties:
-                  version:
-                    type: string
                   name:
                     type: string
+                    example: oiaf
+                  version:
+                    type: string
+                    example: dev
+                  commit:
+                    type: string
+                    example: unknown
+                  build_date:
+                    type: string
+                    example: unknown
   /v1/access/evaluate:
     post:
       tags: [access]
@@ -556,6 +599,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [policy, request]
               properties:
                 policy:
                   $ref: "#/components/schemas/Policy"
@@ -564,10 +608,18 @@ paths:
       responses:
         "200":
           description: Policy decision
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyDecision"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /v1/policies/{id}:
     get:
       tags: [policies]
@@ -761,6 +813,45 @@ paths:
                   $ref: "#/components/schemas/AuditEvent"
         "401":
           $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [audit]
+      summary: Report an audit event
+      description: >
+        Ingest a single audit event from an admin or adapter client. The
+        authenticated token determines the actor; the server derives id,
+        timestamp, previous_hash and hash, and client-supplied values for
+        those fields are ignored. Request bodies are limited to 1 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuditEventReport"
+      responses:
+        "201":
+          description: Audit event recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [recorded]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Request body too large
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /v1/audit/verify:
     get:
       tags: [audit]
@@ -800,6 +891,12 @@ components:
             $ref: "#/components/schemas/Error"
     Unauthorized:
       description: Unauthorized
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Forbidden
       content:
         application/json:
           schema:
@@ -1019,6 +1116,27 @@ components:
         updated_at:
           type: string
           format: date-time
+    PolicyDecision:
+      type: object
+      required: [effect, policy_id, reasons]
+      properties:
+        effect:
+          type: string
+          enum: [allow, deny, challenge, alert]
+        policy_id:
+          type: string
+        reasons:
+          type: array
+          items:
+            type: string
+        challenge:
+          type: object
+          properties:
+            methods:
+              type: array
+              items:
+                type: string
+                enum: [totp, push, webauthn, email, sms]
     Adapter:
       type: object
       properties:
@@ -1074,3 +1192,36 @@ components:
           type: string
         hash:
           type: string
+    AuditEventReport:
+      type: object
+      description: >
+        Client-reported audit event fields. Server-owned fields (id, timestamp,
+        actor, previous_hash, hash) are ignored if supplied and derived from
+        the authenticated token and audit hash chain.
+      required: [type, target]
+      properties:
+        type:
+          type: string
+        target:
+          type: object
+          required: [type, id]
+          properties:
+            type:
+              type: string
+              enum: [identity, resource, policy, challenge, adapter]
+            id:
+              type: string
+        decision:
+          type: string
+          enum: [allow, deny, challenge, alert]
+        risk_score:
+          type: integer
+          minimum: 0
+          maximum: 100
+        reasons:
+          type: array
+          items:
+            type: string
+        metadata:
+          type: object
+          additionalProperties: true

@@ -5,6 +5,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -38,9 +39,24 @@ type ceremonyOptions struct {
 	} `json:"publicKey"`
 }
 
+// injectAdminToken is a pass-through authentication middleware that attaches a
+// synthetic admin token. These tests cover endpoint wiring, not token handling
+// (auth has its own tests), while route RBAC still requires an authenticated
+// role on every request.
+func injectAdminToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), auth.TokenContextKey, &types.AuthToken{
+			ID:   "webauthn-test-admin",
+			Name: "webauthn-test-admin",
+			Role: types.RoleAdmin,
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 // newWebAuthnTestHandler builds an API handler with the WebAuthn factor
-// enabled over a memory store. Auth middleware is pass-through: these tests
-// cover endpoint wiring, not token handling (auth has its own tests).
+// enabled over a memory store. Auth middleware injects an admin token so the
+// route RBAC policy admits these endpoint wiring tests.
 func newWebAuthnTestHandler(t *testing.T) (http.Handler, storage.Store, *mfa.WebAuthnService) {
 	t.Helper()
 	store := storage.NewMemoryStore()
@@ -62,7 +78,7 @@ func newWebAuthnTestHandler(t *testing.T) (http.Handler, storage.Store, *mfa.Web
 	handler := NewHandler(store, authSvc, auditSvc, policyEngine, riskEngine, challengeSvc, totpSvc, pushSvc, webauthnSvc, nil, nil, nil, slog.Default())
 
 	mux := http.NewServeMux()
-	handler.RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+	handler.RegisterRoutes(mux, injectAdminToken)
 	return mux, store, webauthnSvc
 }
 
@@ -252,7 +268,7 @@ func TestWebAuthnEndpointsUnconfiguredReturns503(t *testing.T) {
 		challenge.New(store, mfa.NewTOTPService(store), mfa.NewPushService(store, 60), nil, auditSvc, 300, 5),
 		mfa.NewTOTPService(store), mfa.NewPushService(store, 60), nil, nil, nil, nil, slog.Default())
 	mux := http.NewServeMux()
-	handler.RegisterRoutes(mux, func(next http.Handler) http.Handler { return next })
+	handler.RegisterRoutes(mux, injectAdminToken)
 
 	for _, path := range []string{
 		"/v1/identities/id-1/factors/webauthn/registration/begin",

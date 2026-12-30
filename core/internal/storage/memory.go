@@ -206,7 +206,8 @@ type memoryAdapterStore struct{ m *MemoryStore }
 func (s *memoryAdapterStore) Create(_ context.Context, adapter *types.Adapter) error {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
-	s.m.adapters[adapter.ID] = adapter
+	stored := *adapter
+	s.m.adapters[stored.ID] = &stored
 	return nil
 }
 
@@ -217,7 +218,8 @@ func (s *memoryAdapterStore) Get(_ context.Context, id string) (*types.Adapter, 
 	if !ok {
 		return nil, fmt.Errorf("not found: %s", id)
 	}
-	return v, nil
+	stored := *v
+	return &stored, nil
 }
 
 func (s *memoryAdapterStore) List(_ context.Context) ([]*types.Adapter, error) {
@@ -225,9 +227,21 @@ func (s *memoryAdapterStore) List(_ context.Context) ([]*types.Adapter, error) {
 	defer s.m.mu.RUnlock()
 	result := make([]*types.Adapter, 0, len(s.m.adapters))
 	for _, v := range s.m.adapters {
-		result = append(result, v)
+		stored := *v
+		result = append(result, &stored)
 	}
 	return result, nil
+}
+
+func (s *memoryAdapterStore) Update(_ context.Context, adapter *types.Adapter) error {
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	if _, ok := s.m.adapters[adapter.ID]; !ok {
+		return fmt.Errorf("not found: %s", adapter.ID)
+	}
+	stored := *adapter
+	s.m.adapters[stored.ID] = &stored
+	return nil
 }
 
 func (s *memoryAdapterStore) Delete(_ context.Context, id string) error {
@@ -288,7 +302,7 @@ type memoryChallengeStore struct{ m *MemoryStore }
 func (s *memoryChallengeStore) Create(_ context.Context, challenge *types.Challenge) error {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
-	s.m.challenges[challenge.ID] = challenge
+	s.m.challenges[challenge.ID] = cloneChallenge(challenge)
 	return nil
 }
 
@@ -299,7 +313,7 @@ func (s *memoryChallengeStore) Get(_ context.Context, id string) (*types.Challen
 	if !ok {
 		return nil, fmt.Errorf("not found: %s", id)
 	}
-	return v, nil
+	return cloneChallenge(v), nil
 }
 
 func (s *memoryChallengeStore) Update(_ context.Context, challenge *types.Challenge) error {
@@ -308,7 +322,7 @@ func (s *memoryChallengeStore) Update(_ context.Context, challenge *types.Challe
 	if _, ok := s.m.challenges[challenge.ID]; !ok {
 		return fmt.Errorf("not found: %s", challenge.ID)
 	}
-	s.m.challenges[challenge.ID] = challenge
+	s.m.challenges[challenge.ID] = cloneChallenge(challenge)
 	return nil
 }
 
@@ -317,7 +331,7 @@ func (s *memoryChallengeStore) List(_ context.Context) ([]*types.Challenge, erro
 	defer s.m.mu.RUnlock()
 	result := make([]*types.Challenge, 0, len(s.m.challenges))
 	for _, v := range s.m.challenges {
-		result = append(result, v)
+		result = append(result, cloneChallenge(v))
 	}
 	return result, nil
 }
@@ -375,7 +389,8 @@ type memoryAuthTokenStore struct{ m *MemoryStore }
 func (s *memoryAuthTokenStore) Create(_ context.Context, token *types.AuthToken) error {
 	s.m.mu.Lock()
 	defer s.m.mu.Unlock()
-	s.m.authTokens[token.ID] = token
+	stored := *token
+	s.m.authTokens[stored.ID] = &stored
 	return nil
 }
 
@@ -384,7 +399,8 @@ func (s *memoryAuthTokenStore) GetByHash(_ context.Context, hash string) (*types
 	defer s.m.mu.RUnlock()
 	for _, v := range s.m.authTokens {
 		if v.TokenHash == hash {
-			return v, nil
+			stored := *v
+			return &stored, nil
 		}
 	}
 	return nil, fmt.Errorf("not found: %s", hash)
@@ -395,7 +411,8 @@ func (s *memoryAuthTokenStore) List(_ context.Context) ([]*types.AuthToken, erro
 	defer s.m.mu.RUnlock()
 	result := make([]*types.AuthToken, 0, len(s.m.authTokens))
 	for _, v := range s.m.authTokens {
-		result = append(result, v)
+		stored := *v
+		result = append(result, &stored)
 	}
 	return result, nil
 }

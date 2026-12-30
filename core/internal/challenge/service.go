@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Schildkrote/oiaf/core/internal/audit"
@@ -17,6 +18,10 @@ import (
 )
 
 type Service struct {
+	// mu serializes challenge state transitions from preVerify through
+	// verification, storage update, and audit so each challenge can be
+	// resolved at most once on a single node.
+	mu          sync.Mutex
 	store       storage.Store
 	totp        *mfa.TOTPService
 	push        *mfa.PushService
@@ -58,7 +63,7 @@ func (s *Service) Create(ctx context.Context, identityID string, requestID strin
 		ID:          types.NewID(),
 		IdentityID:  identityID,
 		RequestID:   requestID,
-		Methods:     methods,
+		Methods:     append([]types.MFAMethod(nil), methods...),
 		Status:      types.ChallengeStatusPending,
 		PushNumber:  pushNumber,
 		Nonce:       types.NewID(),
@@ -81,6 +86,9 @@ func (s *Service) Create(ctx context.Context, identityID string, requestID strin
 }
 
 func (s *Service) VerifyTOTP(ctx context.Context, challengeID string, code string) (*types.Challenge, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	ch, err := s.preVerify(ctx, challengeID)
 	if err != nil {
 		return nil, err
@@ -96,7 +104,9 @@ func (s *Service) VerifyTOTP(ctx context.Context, challengeID string, code strin
 	if valid {
 		ch.Status = types.ChallengeStatusApproved
 		ch.ResolvedAt = &now
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		s.audit.Emit(ctx, "challenge.verified",
 			types.AuditActor{Type: types.ActorUser, ID: ch.IdentityID},
 			types.AuditTarget{Type: types.TargetChallenge, ID: ch.ID},
@@ -107,7 +117,9 @@ func (s *Service) VerifyTOTP(ctx context.Context, challengeID string, code strin
 	if ch.Attempts >= ch.MaxAttempts {
 		ch.Status = types.ChallengeStatusFailed
 	}
-	s.store.Challenges(ctx).Update(ctx, ch)
+	if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+		return nil, err
+	}
 	s.audit.Emit(ctx, "challenge.failed",
 		types.AuditActor{Type: types.ActorUser, ID: ch.IdentityID},
 		types.AuditTarget{Type: types.TargetChallenge, ID: ch.ID},
@@ -116,6 +128,9 @@ func (s *Service) VerifyTOTP(ctx context.Context, challengeID string, code strin
 }
 
 func (s *Service) VerifyPush(ctx context.Context, challengeID string, deviceID string, number int, signature string, timestamp time.Time) (*types.Challenge, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	ch, err := s.preVerify(ctx, challengeID)
 	if err != nil {
 		return nil, err
@@ -124,7 +139,9 @@ func (s *Service) VerifyPush(ctx context.Context, challengeID string, deviceID s
 	ch.Attempts++
 
 	if number != ch.PushNumber {
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("number mismatch")
 	}
 
@@ -132,14 +149,18 @@ func (s *Service) VerifyPush(ctx context.Context, challengeID string, deviceID s
 		if ch.Attempts >= ch.MaxAttempts {
 			ch.Status = types.ChallengeStatusFailed
 		}
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("push verification failed: %w", err)
 	}
 
 	now := time.Now().UTC()
 	ch.Status = types.ChallengeStatusApproved
 	ch.ResolvedAt = &now
-	s.store.Challenges(ctx).Update(ctx, ch)
+	if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+		return nil, err
+	}
 	s.audit.Emit(ctx, "challenge.verified",
 		types.AuditActor{Type: types.ActorUser, ID: ch.IdentityID},
 		types.AuditTarget{Type: types.TargetChallenge, ID: ch.ID},
@@ -156,6 +177,9 @@ func (s *Service) BeginWebAuthn(ctx context.Context, challengeID string) ([]byte
 		return nil, fmt.Errorf("webauthn factor not configured")
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	ch, err := s.store.Challenges(ctx).Get(ctx, challengeID)
 	if err != nil {
 		return nil, err
@@ -165,7 +189,9 @@ func (s *Service) BeginWebAuthn(ctx context.Context, challengeID string) ([]byte
 	}
 	if time.Now().After(ch.ExpiresAt) {
 		ch.Status = types.ChallengeStatusExpired
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("challenge expired")
 	}
 	if !s.allowsMethod(ch, types.MFAMethodWebAuthn) {
@@ -198,6 +224,9 @@ func (s *Service) FinishWebAuthn(ctx context.Context, challengeID string, r *htt
 		return nil, fmt.Errorf("webauthn factor not configured")
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	ch, err := s.preVerify(ctx, challengeID)
 	if err != nil {
 		return nil, err
@@ -219,7 +248,9 @@ func (s *Service) FinishWebAuthn(ctx context.Context, challengeID string, r *htt
 	if valid {
 		ch.Status = types.ChallengeStatusApproved
 		ch.ResolvedAt = &now
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		s.audit.Emit(ctx, "challenge.verified",
 			types.AuditActor{Type: types.ActorUser, ID: ch.IdentityID},
 			types.AuditTarget{Type: types.TargetChallenge, ID: ch.ID},
@@ -230,7 +261,9 @@ func (s *Service) FinishWebAuthn(ctx context.Context, challengeID string, r *htt
 	if ch.Attempts >= ch.MaxAttempts {
 		ch.Status = types.ChallengeStatusFailed
 	}
-	s.store.Challenges(ctx).Update(ctx, ch)
+	if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+		return nil, err
+	}
 	s.audit.Emit(ctx, "challenge.failed",
 		types.AuditActor{Type: types.ActorUser, ID: ch.IdentityID},
 		types.AuditTarget{Type: types.TargetChallenge, ID: ch.ID},
@@ -243,7 +276,7 @@ func (s *Service) FinishWebAuthn(ctx context.Context, challengeID string, r *htt
 
 // preVerify loads a challenge and enforces the common lifecycle gates:
 // pending status, expiry, and remaining attempts. Callers increment Attempts
-// themselves after preVerify returns.
+// themselves after preVerify returns. Callers must hold s.mu.
 func (s *Service) preVerify(ctx context.Context, challengeID string) (*types.Challenge, error) {
 	ch, err := s.store.Challenges(ctx).Get(ctx, challengeID)
 	if err != nil {
@@ -254,12 +287,16 @@ func (s *Service) preVerify(ctx context.Context, challengeID string) (*types.Cha
 	}
 	if time.Now().After(ch.ExpiresAt) {
 		ch.Status = types.ChallengeStatusExpired
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("challenge expired")
 	}
 	if ch.Attempts >= ch.MaxAttempts {
 		ch.Status = types.ChallengeStatusFailed
-		s.store.Challenges(ctx).Update(ctx, ch)
+		if err := s.store.Challenges(ctx).Update(ctx, ch); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("too many attempts")
 	}
 	return ch, nil

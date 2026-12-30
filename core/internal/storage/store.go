@@ -51,6 +51,7 @@ type AdapterStore interface {
 	Create(ctx context.Context, adapter *types.Adapter) error
 	Get(ctx context.Context, id string) (*types.Adapter, error)
 	List(ctx context.Context) ([]*types.Adapter, error)
+	Update(ctx context.Context, adapter *types.Adapter) error
 	Delete(ctx context.Context, id string) error
 }
 
