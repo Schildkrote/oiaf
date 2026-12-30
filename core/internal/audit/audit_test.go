@@ -5,6 +5,8 @@ package audit
 
 import (
 	"context"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/Schildkrote/oiaf/core/internal/storage"
@@ -104,4 +106,101 @@ func TestHashChainIntegrity(t *testing.T) {
 	if events[0].Hash == events[1].Hash {
 		t.Fatal("event hashes must be unique")
 	}
+}
+
+func assertFullChain(t *testing.T, svc *Service, want int) {
+	t.Helper()
+	ctx := context.Background()
+	events, err := svc.List(ctx, storage.AuditFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != want {
+		t.Fatalf("expected %d events, got %d", want, len(events))
+	}
+	ids := make(map[string]bool, want)
+	for i, ev := range events {
+		if ids[ev.ID] {
+			t.Fatalf("duplicate event id %s", ev.ID)
+		}
+		ids[ev.ID] = true
+		if i == 0 {
+			if ev.PreviousHash != "" {
+				t.Fatal("first event should have empty previous hash")
+			}
+			continue
+		}
+		if ev.PreviousHash != events[i-1].Hash {
+			t.Fatalf("hash chain broken at index %d", i)
+		}
+	}
+	ok, count, err := svc.Verify(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || count != want {
+		t.Fatalf("Verify = (%v, %d), want (true, %d)", ok, count, want)
+	}
+}
+
+func emitConcurrently(t *testing.T, svc *Service, workers, perWorker int) {
+	t.Helper()
+	ctx := context.Background()
+	actor := types.AuditActor{Type: types.ActorUser, ID: "user-1"}
+	target := types.AuditTarget{Type: types.TargetResource, ID: "res-1"}
+
+	start := make(chan struct{})
+	errs := make(chan error, workers*perWorker)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < perWorker; i++ {
+				errs <- svc.Emit(ctx, "access_decision", actor, target, types.DecisionAllow, 10, []string{"ok"}, nil)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("Emit failed: %v", err)
+		}
+	}
+}
+
+func TestConcurrentEmitMemoryStore(t *testing.T) {
+	svc := New(storage.NewMemoryStore())
+	emitConcurrently(t, svc, 64, 8)
+	assertFullChain(t, svc, 64*8)
+}
+
+func TestConcurrentEmitFileStoreReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oiaf.json")
+	fs, err := storage.NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(fs)
+	emitConcurrently(t, svc, 32, 8)
+	assertFullChain(t, svc, 32*8)
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := storage.NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	svc2 := New(reopened)
+	assertFullChain(t, svc2, 32*8)
+
+	if err := svc2.Emit(context.Background(), "access_decision", types.AuditActor{Type: types.ActorUser, ID: "user-1"}, types.AuditTarget{Type: types.TargetResource, ID: "res-1"}, types.DecisionAllow, 10, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFullChain(t, svc2, 32*8+1)
 }

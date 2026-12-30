@@ -4,7 +4,16 @@
 // oiaf-pam-helper is the PAM-side enforcement point for OIAF. It is designed
 // to be invoked from pam_exec.so (expose_authtok) during the auth phase:
 //
-//	auth  [success=ok default=ignore]  pam_exec.so  expose_authtok  /usr/local/bin/oiaf-pam-helper
+//	auth [success=ok ignore=ignore default=die] pam_exec.so expose_authtok /usr/local/bin/oiaf-pam-exec
+//
+// /usr/local/bin/oiaf-pam-exec is a root-owned, mode 0755 wrapper that loads
+// /etc/oiaf/pam-env (mode 0600) and then execs /usr/local/bin/oiaf-pam-helper
+// with its arguments; neither the wrapper nor the PAM fragment contains
+// credentials. The selective ignore=ignore control accepts only PAM_IGNORE;
+// pam_exec returns that result during pam_setcred, which the live proof
+// exercises after approval. The helper never exits with pam_exec's PAM_IGNORE
+// status (25). Helper failures, PAM_SYSTEM_ERR, PAM_AUTH_ERR and all other
+// non-success results still fail closed.
 //
 // Flow:
 //  1. Read the PAM environment (PAM_USER, PAM_SERVICE, PAM_TYPE, PAM_RHOST,
@@ -19,6 +28,14 @@
 //     allow on approval / deny on rejection.
 //  4. Fail closed on any OIAF or transport error unless OIAF_PAM_FAIL_OPEN
 //     is explicitly set (dangerous; intended for audited rollouts only).
+//     Malformed, challenge-less or unrecognised responses always fail
+//     closed, regardless of OIAF_PAM_FAIL_OPEN. Every JSON body the helper
+//     sends is built with encoding/json (never by string concatenation).
+//
+// Limits: unit tests of this helper do not certify sshd/PAM behaviour, and
+// they do not resolve the ambiguity of an SSH password and a TOTP code both
+// being read from the same stdin/PAM conversation. Live Linux integration
+// testing remains a separate required gate.
 //
 // Exit codes: 0 = PAM_SUCCESS, 6 = PAM_CONV_ERR, 7 = PAM_AUTH_ERR,
 // 8 = PAM_SYSTEM_ERR. Never logs secrets, TOTP codes, or authtok values.
@@ -167,7 +184,177 @@ func buildRequest(cfg *config) map[string]interface{} {
 	}
 }
 
-func evaluate(ctx context.Context, cfg *config, req map[string]interface{}) (map[string]interface{}, error) {
+// Response size and shape limits. The OIAF core is trusted only as far as its
+// answers validate; anything else is treated as a failure.
+const (
+	maxChallengeIDLen = 128
+	maxLoggedReasons  = 8
+	maxLoggedLen      = 200
+)
+
+// evalResponse is the validated subset of the /v1/access/evaluate response.
+type evalResponse struct {
+	Decision  string         `json:"decision"`
+	RiskScore *float64       `json:"risk_score"`
+	Reasons   []string       `json:"reasons"`
+	Challenge *challengeInfo `json:"challenge"`
+}
+
+type challengeInfo struct {
+	ID      string   `json:"id"`
+	Methods []string `json:"methods"`
+}
+
+// verifyResponse is the validated subset of the challenge verify response.
+type verifyResponse struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+// errMalformed marks a response that is syntactically or semantically invalid.
+// Malformed responses always fail closed, even when OIAF_PAM_FAIL_OPEN is set:
+// fail-open is only for an unreachable server, never for an answer we cannot
+// trust.
+var errMalformed = errors.New("malformed OIAF response")
+
+// verifyBody is the TOTP verify request. It is always built with
+// json.Marshal so quotes, backslashes and control characters in the code can
+// never alter the JSON structure.
+type verifyBody struct {
+	Method string `json:"method"`
+	Code   string `json:"code"`
+}
+
+func buildVerifyBody(code string) ([]byte, error) {
+	return json.Marshal(verifyBody{Method: "totp", Code: code})
+}
+
+// decodeStrict decodes exactly one JSON object into v, rejecting empty
+// bodies, trailing data, and values of the wrong type. Errors never include
+// the body so server-supplied content cannot leak into logs.
+func decodeStrict(raw []byte, v interface{}) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed[0] != '{' {
+		return fmt.Errorf("%w: not a JSON object", errMalformed)
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("%w: %s", errMalformed, jsonErrKind(err))
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("%w: trailing data", errMalformed)
+	}
+	return nil
+}
+
+// jsonErrKind describes a decode failure without echoing input bytes.
+func jsonErrKind(err error) string {
+	var ute *json.UnmarshalTypeError
+	var se *json.SyntaxError
+	switch {
+	case errors.As(err, &ute):
+		return "field " + sanitizeLog(ute.Field) + " has wrong type"
+	case errors.As(err, &se):
+		return "invalid JSON syntax"
+	default:
+		return "invalid JSON"
+	}
+}
+
+// sanitizeLog makes a server-supplied string safe for a single log line:
+// control characters are replaced and the length is capped.
+func sanitizeLog(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxLoggedLen {
+			b.WriteString("...")
+			break
+		}
+		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			r = '?'
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+func sanitizeReasons(reasons []string) []string {
+	out := make([]string, 0, len(reasons))
+	for i, r := range reasons {
+		if i >= maxLoggedReasons {
+			break
+		}
+		out = append(out, sanitizeLog(r))
+	}
+	return out
+}
+
+// validChallengeID restricts the challenge ID to a conservative charset: it
+// is spliced into a URL path, so slashes, dots-only segments, '?', '#', '%'
+// and whitespace must never be accepted.
+func validChallengeID(id string) bool {
+	if id == "" || len(id) > maxChallengeIDLen {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parseEvalResponse(raw []byte) (*evalResponse, error) {
+	var resp evalResponse
+	if err := decodeStrict(raw, &resp); err != nil {
+		return nil, err
+	}
+	switch resp.Decision {
+	case "allow", "alert", "deny":
+	case "challenge":
+		if resp.Challenge == nil {
+			return nil, fmt.Errorf("%w: challenge decision without challenge details", errMalformed)
+		}
+		if !validChallengeID(resp.Challenge.ID) {
+			return nil, fmt.Errorf("%w: invalid challenge id", errMalformed)
+		}
+		if len(resp.Challenge.Methods) == 0 {
+			return nil, fmt.Errorf("%w: challenge without methods", errMalformed)
+		}
+		hasTOTP := false
+		for _, m := range resp.Challenge.Methods {
+			if m == "totp" {
+				hasTOTP = true
+			}
+		}
+		if !hasTOTP {
+			return nil, fmt.Errorf("%w: no supported challenge method", errMalformed)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown decision", errMalformed)
+	}
+	return &resp, nil
+}
+
+func parseVerifyResponse(raw []byte, wantID string) (*verifyResponse, error) {
+	var resp verifyResponse
+	if err := decodeStrict(raw, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Status == "" {
+		return nil, fmt.Errorf("%w: verify response without status", errMalformed)
+	}
+	if resp.ID != "" && resp.ID != wantID {
+		return nil, fmt.Errorf("%w: verify response for a different challenge", errMalformed)
+	}
+	return &resp, nil
+}
+
+func evaluate(ctx context.Context, cfg *config, req map[string]interface{}) (*evalResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -177,45 +364,37 @@ func evaluate(ctx context.Context, cfg *config, req map[string]interface{}) (map
 	if err != nil {
 		return nil, err
 	}
-	var decision map[string]interface{}
-	if err := json.Unmarshal(raw, &decision); err != nil {
-		return nil, fmt.Errorf("decode evaluate response: %w", err)
-	}
-	return decision, nil
+	return parseEvalResponse(raw)
 }
 
-// resolveChallenge prompts for and verifies a TOTP challenge.
-func resolveChallenge(ctx context.Context, cfg *config, decision map[string]interface{}) error {
-	ch, _ := decision["challenge"].(map[string]interface{})
-	if ch == nil {
-		return errors.New("challenge decision without challenge details")
+// resolveChallenge prompts for and verifies a TOTP challenge. The decision
+// must already have passed parseEvalResponse.
+func resolveChallenge(ctx context.Context, cfg *config, decision *evalResponse) error {
+	if decision == nil || decision.Challenge == nil || !validChallengeID(decision.Challenge.ID) {
+		return errors.New("challenge missing or invalid")
 	}
-	id, _ := ch["id"].(string)
-	if id == "" {
-		return errors.New("challenge missing id")
-	}
-	if methods, ok := ch["methods"].([]interface{}); ok && len(methods) > 0 {
-		if fmt.Sprintf("%v", methods[0]) != "totp" {
-			return fmt.Errorf("unsupported challenge method: %v", methods[0])
-		}
-	}
+	id := decision.Challenge.ID
 
 	code, err := promptTOTP(cfg)
 	if err != nil {
 		return err
 	}
+	body, err := buildVerifyBody(code)
+	if err != nil {
+		return errors.New("build verify request failed")
+	}
 
 	client := sdk.New(cfg.server, cfg.token, sdk.WithTimeout(cfg.timeout))
-	raw, err := client.VerifyChallenge(ctx, id, []byte(`{"method":"totp","code":"`+code+`"}`))
+	raw, err := client.VerifyChallenge(ctx, id, body)
 	if err != nil {
 		return err
 	}
-	var verified map[string]interface{}
-	if err := json.Unmarshal(raw, &verified); err != nil {
-		return fmt.Errorf("decode verify response: %w", err)
+	verified, err := parseVerifyResponse(raw, id)
+	if err != nil {
+		return err
 	}
-	if status, _ := verified["status"].(string); status != "approved" {
-		logf("challenge rejected (status=%s)", status)
+	if verified.Status != "approved" {
+		logf("challenge rejected (status=%s)", sanitizeLog(verified.Status))
 		return errors.New("challenge not approved")
 	}
 	logf("challenge approved")
@@ -309,19 +488,24 @@ func run(ctx context.Context, cfg *config) int {
 
 	decision, err := evaluate(ctx, cfg, buildRequest(cfg))
 	if err != nil {
+		if errors.Is(err, errMalformed) {
+			// An answer we cannot trust is never grounds to fail open.
+			logf("evaluate returned an invalid response: %v; failing closed", err)
+			return exitSysErr
+		}
 		logf("evaluate failed: %v; failing %s", err, mode(cfg.failOpen))
 		return fail(cfg.failOpen)
 	}
 
-	switch d, _ := decision["decision"].(string); d {
+	switch decision.Decision {
 	case "allow":
-		logf("allow (risk_score=%v, reasons=%v)", decision["risk_score"], decision["reasons"])
+		logf("allow (risk_score=%s, reasons=%q)", scoreString(decision.RiskScore), sanitizeReasons(decision.Reasons))
 		return exitSuccess
 	case "alert":
-		logf("alert treated as allow (reasons=%v)", decision["reasons"])
+		logf("alert treated as allow (reasons=%q)", sanitizeReasons(decision.Reasons))
 		return exitSuccess
 	case "deny":
-		logf("deny (risk_score=%v, reasons=%v)", decision["risk_score"], decision["reasons"])
+		logf("deny (risk_score=%s, reasons=%q)", scoreString(decision.RiskScore), sanitizeReasons(decision.Reasons))
 		return exitAuthErr
 	case "challenge":
 		if err := resolveChallenge(ctx, cfg, decision); err != nil {
@@ -330,9 +514,17 @@ func run(ctx context.Context, cfg *config) int {
 		}
 		return exitSuccess
 	default:
-		logf("unknown decision %q; failing %s", d, mode(cfg.failOpen))
-		return fail(cfg.failOpen)
+		// Unreachable after parseEvalResponse; kept as a fail-closed backstop.
+		logf("unknown decision; failing closed")
+		return exitSysErr
 	}
+}
+
+func scoreString(p *float64) string {
+	if p == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*p, 'f', -1, 64)
 }
 
 func mode(failOpen bool) string {

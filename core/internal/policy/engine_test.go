@@ -424,3 +424,145 @@ func TestBuiltinEngine_PriorityOrdering(t *testing.T) {
 		t.Fatalf("expected deny (higher priority wins), got %s", dec.Effect)
 	}
 }
+
+func TestBuiltinEngine_EvaluateInlineIgnoresStoredPolicies(t *testing.T) {
+	stored := &types.Policy{
+		ID:         "stored-deny",
+		Enabled:    true,
+		Priority:   100,
+		Effect:     types.DecisionDeny,
+		Conditions: mustConditions(t, map[string]interface{}{"path": "resource.type", "op": "eq", "value": "ssh"}),
+		CreatedAt:  time.Now(),
+		UpdatedAt:  time.Now(),
+	}
+	store := newTestStore(t, stored)
+	engine := NewBuiltinEngine(store)
+
+	inline := &types.Policy{
+		ID:         "inline-allow",
+		Enabled:    true,
+		Priority:   1,
+		Effect:     types.DecisionAllow,
+		Conditions: mustConditions(t, map[string]interface{}{"path": "resource.type", "op": "eq", "value": "ssh"}),
+		CreatedAt:  time.Now(),
+		UpdatedAt:  time.Now(),
+	}
+	req := types.AccessRequest{
+		Identity: types.AccessIdentity{Username: "alice", Type: "person"},
+		Resource: types.AccessResource{Type: "ssh", Name: "prod", Sensitivity: "high"},
+	}
+
+	storedDecision, err := engine.Evaluate(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedDecision.Effect != types.DecisionDeny {
+		t.Fatalf("expected stored deny, got %s", storedDecision.Effect)
+	}
+
+	inlineDecision, err := engine.EvaluateInline(context.Background(), inline, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inlineDecision.Effect != types.DecisionAllow {
+		t.Fatalf("expected inline allow, got %s", inlineDecision.Effect)
+	}
+	if inlineDecision.PolicyID != "inline-allow" {
+		t.Fatalf("expected inline policy id, got %q", inlineDecision.PolicyID)
+	}
+}
+
+func TestBuiltinEngine_EvaluateInlineConditionFlipAndDisabled(t *testing.T) {
+	engine := NewBuiltinEngine(newTestStore(t))
+	cond := map[string]interface{}{"path": "resource.sensitivity", "op": "eq", "value": "high"}
+	inline := &types.Policy{
+		ID:         "inline-deny-high",
+		Enabled:    true,
+		Priority:   10,
+		Effect:     types.DecisionDeny,
+		Conditions: mustConditions(t, cond),
+		CreatedAt:  time.Now(),
+		UpdatedAt:  time.Now(),
+	}
+
+	matching := types.AccessRequest{
+		Identity: types.AccessIdentity{Username: "alice", Type: "person"},
+		Resource: types.AccessResource{Type: "api", Name: "prod-api", Sensitivity: "high"},
+	}
+	dec, err := engine.EvaluateInline(context.Background(), inline, matching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Effect != types.DecisionDeny || dec.PolicyID != "inline-deny-high" {
+		t.Fatalf("expected inline deny match, got %+v", dec)
+	}
+
+	nonMatching := matching
+	nonMatching.Resource.Sensitivity = "low"
+	dec, err = engine.EvaluateInline(context.Background(), inline, nonMatching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Effect != types.DecisionAllow {
+		t.Fatalf("expected low sensitivity default allow, got %s", dec.Effect)
+	}
+	if dec.PolicyID != "" {
+		t.Fatalf("expected default decision without policy id, got %q", dec.PolicyID)
+	}
+
+	disabled := *inline
+	disabled.Enabled = false
+	dec, err = engine.EvaluateInline(context.Background(), &disabled, matching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Effect != types.DecisionDeny {
+		t.Fatalf("expected high sensitivity default deny for disabled policy, got %s", dec.Effect)
+	}
+	if dec.PolicyID != "" {
+		t.Fatalf("disabled policy must not match, got policy id %q", dec.PolicyID)
+	}
+	if len(dec.Reasons) != 1 || dec.Reasons[0] != "default deny for high/critical sensitivity resource" {
+		t.Fatalf("unexpected disabled reasons: %v", dec.Reasons)
+	}
+}
+
+func TestValidatePolicyAndConditions(t *testing.T) {
+	validConditions := mustConditions(t, map[string]interface{}{
+		"any": []interface{}{
+			map[string]interface{}{"path": "resource.type", "op": "eq", "value": "ssh"},
+			map[string]interface{}{"not": map[string]interface{}{"path": "source.ip", "op": "exists"}},
+		},
+	})
+	valid := &types.Policy{Effect: types.DecisionDeny, Conditions: validConditions}
+	if err := ValidatePolicy(valid); err != nil {
+		t.Fatalf("expected valid policy, got %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		policy *types.Policy
+	}{
+		{name: "nil policy", policy: nil},
+		{name: "missing effect", policy: &types.Policy{Conditions: validConditions}},
+		{name: "unknown effect", policy: &types.Policy{Effect: "block", Conditions: validConditions}},
+		{name: "missing conditions", policy: &types.Policy{Effect: types.DecisionDeny}},
+		{name: "null conditions", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage("null")}},
+		{name: "empty conditions object", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage(`{}`)}},
+		{name: "malformed conditions json", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage(`{"all":`)}},
+		{name: "unknown operator", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: mustConditions(t, map[string]interface{}{"path": "resource.type", "op": "wat", "value": "ssh"})}},
+		{name: "leaf missing value", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: mustConditions(t, map[string]interface{}{"path": "resource.type", "op": "eq"})}},
+		{name: "empty all", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage(`{"all":[]}`)}},
+		{name: "invalid not", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage(`{"not":{}}`)}},
+		{name: "unknown field", policy: &types.Policy{Effect: types.DecisionDeny, Conditions: json.RawMessage(`{"path":"resource.type","op":"exists","extra":true}`)}},
+		{name: "invalid challenge method", policy: &types.Policy{Effect: types.DecisionChallenge, Conditions: validConditions, Challenge: &types.ChallengeSpec{Methods: []types.MFAMethod{"carrier-pigeon"}}}},
+		{name: "empty challenge methods", policy: &types.Policy{Effect: types.DecisionChallenge, Conditions: validConditions, Challenge: &types.ChallengeSpec{}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidatePolicy(tc.policy); err == nil {
+				t.Fatalf("expected validation error")
+			}
+		})
+	}
+}

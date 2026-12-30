@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -45,7 +46,11 @@ func main() {
 
 	logger := logging.Setup(cfg.Server.LogLevel, cfg.Server.LogFormat)
 
-	store := storage.NewMemoryStore()
+	store, err := openStore(cfg)
+	if err != nil {
+		logger.Error("failed to open storage", "driver", cfg.Storage.Driver, "path", cfg.Storage.Path, "error", err)
+		os.Exit(1)
+	}
 	defer store.Close()
 
 	if err := ensureToken(cfg.AdminToken(), "OIAF_ADMIN_TOKEN", "admin-token", logger); err != nil {
@@ -105,12 +110,12 @@ func main() {
 	}
 
 	ctx := context.Background()
-	if _, err := authSvc.RegisterToken(ctx, cfg.AdminToken(), "admin", types.RoleAdmin); err != nil {
-		logger.Error("failed to register admin token", "error", err)
+	if err := ensureRegistered(ctx, authSvc, cfg.AdminToken(), "admin", types.RoleAdmin); err != nil {
+		logger.Error("failed to ensure admin token registration", "error", err)
 		os.Exit(1)
 	}
-	if _, err := authSvc.RegisterToken(ctx, cfg.AdapterToken(), "adapter", types.RoleAdapter); err != nil {
-		logger.Error("failed to register adapter token", "error", err)
+	if err := ensureRegistered(ctx, authSvc, cfg.AdapterToken(), "adapter", types.RoleAdapter); err != nil {
+		logger.Error("failed to ensure adapter token registration", "error", err)
 		os.Exit(1)
 	}
 
@@ -141,9 +146,66 @@ func main() {
 	}
 }
 
+// openStore selects the storage backend from configuration. Memory remains the
+// default so tests and ephemeral runs do not create on-disk state.
+func openStore(cfg *config.Config) (storage.Store, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("storage configuration is nil")
+	}
+	driver := strings.ToLower(strings.TrimSpace(cfg.Storage.Driver))
+	switch driver {
+	case "", "memory":
+		return storage.NewMemoryStore(), nil
+	case "file":
+		path := strings.TrimSpace(cfg.Storage.Path)
+		if path == "" {
+			return nil, fmt.Errorf("storage.driver=file requires storage.path")
+		}
+		return storage.NewFileStore(path)
+	default:
+		return nil, fmt.Errorf("unknown storage.driver %q; supported drivers are memory and file", cfg.Storage.Driver)
+	}
+}
+
+// ensureRegistered makes sure the plaintext token is registered exactly once.
+// A token that already authenticates is left alone; only an "invalid token"
+// result triggers registration, so storage failures are reported instead of
+// being disguised as a missing token.
+func ensureRegistered(ctx context.Context, authSvc *auth.Authenticator, plainToken, name string, role types.Role) error {
+	if _, err := authSvc.Validate(ctx, plainToken); err == nil {
+		return nil
+	} else if err.Error() != "invalid token" {
+		return err
+	}
+	_, err := authSvc.RegisterToken(ctx, plainToken, name, role)
+	return err
+}
+
+// tokenDir is a package variable so tests can redirect generated token files
+// into a temporary directory.
+var tokenDir = ".oiaf"
+
 func ensureToken(current, envKey, fileName string, logger *slog.Logger) error {
 	if current != "" {
 		return nil
+	}
+
+	path := filepath.Join(tokenDir, fileName)
+	existing, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		token := strings.TrimSpace(string(existing))
+		if token == "" || strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("token file %q is corrupt or empty", path)
+		}
+		if err := os.Setenv(envKey, token); err != nil {
+			return err
+		}
+		logger.Info("reusing existing token file; set the environment variable to override",
+			"env", envKey, "path", path)
+		return nil
+	case !os.IsNotExist(err):
+		return fmt.Errorf("read token file %q: %w", path, err)
 	}
 
 	token, err := generateToken()
@@ -151,17 +213,32 @@ func ensureToken(current, envKey, fileName string, logger *slog.Logger) error {
 		return err
 	}
 
-	dir := ".oiaf"
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	if err := os.MkdirAll(tokenDir, 0o700); err != nil {
+		return fmt.Errorf("create token directory %q: %w", tokenDir, err)
+	}
+	if err := os.Chmod(tokenDir, 0o700); err != nil {
+		return fmt.Errorf("secure token directory %q: %w", tokenDir, err)
 	}
 
-	path := filepath.Join(dir, fileName)
-	if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
-		return err
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create token file %q: %w", path, err)
+	}
+	_, writeErr := f.WriteString(token)
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	closeErr := f.Close()
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("write token file %q: %w", path, writeErr)
 	}
 
 	if err := os.Setenv(envKey, token); err != nil {
+		_ = os.Remove(path)
 		return err
 	}
 

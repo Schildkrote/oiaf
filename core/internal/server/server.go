@@ -6,8 +6,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/Schildkrote/oiaf/core/internal/api"
 	"github.com/Schildkrote/oiaf/core/internal/audit"
@@ -23,6 +25,23 @@ import (
 	"github.com/Schildkrote/oiaf/core/internal/risk"
 	"github.com/Schildkrote/oiaf/core/internal/storage"
 )
+
+// Build metadata reported by GET /version. These are variables so release
+// builds can override them with -ldflags -X; the defaults deliberately avoid
+// claiming a release version or a verified build when no metadata was injected.
+var (
+	Name      = "oiaf"
+	Version   = "dev"
+	Commit    = "unknown"
+	BuildDate = "unknown"
+)
+
+// ReadinessChecker may optionally be implemented by a store to provide a
+// lightweight local readiness probe. When it is not implemented, /readyz falls
+// back to a read-only Policies().List() call against the store.
+type ReadinessChecker interface {
+	Ready(ctx context.Context) error
+}
 
 type Server struct {
 	cfg       *config.Config
@@ -40,6 +59,12 @@ type Server struct {
 	inventory *inventory.Scanner
 	bus       *bus.Emitter
 	http      *http.Server
+	// initialized becomes true once New has wired the server and becomes false
+	// only in tests that need to exercise the pre-initialization readiness path.
+	initialized atomic.Bool
+	// draining is set before http.Server.Shutdown so readiness fails closed as
+	// soon as shutdown begins.
+	draining atomic.Bool
 }
 
 func New(cfg *config.Config, store storage.Store, logger *slog.Logger, authSvc *auth.Authenticator, auditSvc *audit.Service, policyEngine *policy.BuiltinEngine, riskEngine *risk.RuleEngine, challengeSvc *challenge.Service, totpSvc *mfa.TOTPService, pushSvc *mfa.PushService, webauthnSvc *mfa.WebAuthnService, discoveryEngine *discovery.Engine, inventoryScanner *inventory.Scanner, busEmitter *bus.Emitter) *Server {
@@ -63,6 +88,7 @@ func New(cfg *config.Config, store storage.Store, logger *slog.Logger, authSvc *
 		Addr:    cfg.Server.Addr,
 		Handler: s.Handler(),
 	}
+	s.initialized.Store(true)
 	return s
 }
 
@@ -73,15 +99,18 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
-	})
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
 
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"version": "0.1.0", "name": "oiaf"})
+		writeJSON(w, http.StatusOK, map[string]string{
+			"name":       Name,
+			"version":    Version,
+			"commit":     Commit,
+			"build_date": BuildDate,
+		})
 	})
 
-	if s.cfg.Server.MetricsEnabled {
+	if s.cfg != nil && s.cfg.Server.MetricsEnabled {
 		mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusOK)
@@ -93,7 +122,7 @@ func (s *Server) Handler() http.Handler {
 	authMiddleware := auth.Middleware(s.auth)
 	apiHandler.RegisterRoutes(mux, authMiddleware)
 
-	if s.cfg.Server.UIEnabled {
+	if s.cfg != nil && s.cfg.Server.UIEnabled {
 		mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusOK)
@@ -111,6 +140,47 @@ func (s *Server) Handler() http.Handler {
 	return handler
 }
 
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if !s.initialized.Load() || s.cfg == nil || s.store == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready",
+			"error":  "server is not initialized",
+		})
+		return
+	}
+	if s.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready",
+			"error":  "server is shutting down",
+		})
+		return
+	}
+
+	if err := s.checkStoreReady(r.Context()); err != nil {
+		// Do not return the raw store error: it may contain file paths, DSNs,
+		// tokens, or other sensitive configuration.
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready",
+			"error":  "store unavailable",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+func (s *Server) checkStoreReady(ctx context.Context) error {
+	if checker, ok := s.store.(ReadinessChecker); ok {
+		return checker.Ready(ctx)
+	}
+	policies := s.store.Policies(ctx)
+	if policies == nil {
+		return errors.New("store returned nil policy store")
+	}
+	_, err := policies.List(ctx)
+	return err
+}
+
 func (s *Server) Start() error {
 	s.logger.Info("starting server", "addr", s.cfg.Server.Addr)
 	if s.cfg.Server.TLSCertFile != "" && s.cfg.Server.TLSKeyFile != "" {
@@ -120,6 +190,7 @@ func (s *Server) Start() error {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.draining.Store(true)
 	return s.http.Shutdown(ctx)
 }
 

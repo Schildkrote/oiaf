@@ -21,3 +21,8 @@ tmp/
 
 # mkdocs build output
 site/
+
+# Local durable store snapshots (for example ./data/oiaf-state.json) contain
+# token hashes and audit records. Files remain 0600 on disk; keep them outside
+# source control.
+/data/
