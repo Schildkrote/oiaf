@@ -1,4 +1,4 @@
-FROM golang:1.26.6 AS builder
+FROM golang:1.27.5 AS builder
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
