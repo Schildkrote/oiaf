@@ -66,7 +66,7 @@ restore the backup fragment if needed.
 
 ## Installation and Configuration
 
-Operator procedure: see [`adapters/pam/INSTALL.md`](../../adapters/pam/INSTALL.md).
+Operator procedure: see [`adapters/pam/INSTALL.md`](https://github.com/Schildkrote/oiaf/blob/main/adapters/pam/INSTALL.md).
 
 Server host: `sudo make install-server` then `sudo systemctl daemon-reload`
 and `sudo systemctl enable --now oiafd`.
@@ -161,8 +161,8 @@ isolated `/etc/pam.d/sshd` using `@include oiaf-pam.conf` plus
 asserts the keyboard-interactive, TOTP-only SSH path: wrong TOTP is rejected,
 correct TOTP is accepted, and the audit chain/events correlate
 `challenge.failed`, `challenge.verified`, and `access.evaluate` for `sshd`.
-The gate is reproducible with the command above on any Docker host; its
-verified scope is the TOTP-only Debian/OpenSSH `sshd` path
+The gate is reproducible with the command above on a Docker host with Linux
+container support; its verified scope is the TOTP-only Debian/OpenSSH `sshd` path
 (`debian:bookworm-slim` with `openssh-server`).
 
 Scope limits: this gate does **not** certify password-plus-TOTP
